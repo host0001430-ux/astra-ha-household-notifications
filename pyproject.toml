@@ -1,0 +1,6 @@
+[project]
+name = "ha-household-notifications"
+version = "0.3.0"
+description = "Local Home Assistant event integration for Astra"
+requires-python = ">=3.11,<3.16"
+dependencies = ["astra-plugin-sdk==0.6.6", "grpcio==1.86.1", "grpcio-tools==1.86.1", "protobuf==7.37.1", "typing-extensions==4.16.0", "websockets==16.0"]

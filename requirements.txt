@@ -1,0 +1,6 @@
+astra-plugin-sdk==0.6.6
+grpcio==1.86.1
+grpcio-tools==1.86.1
+protobuf==7.37.1
+typing-extensions==4.16.0
+websockets==16.0

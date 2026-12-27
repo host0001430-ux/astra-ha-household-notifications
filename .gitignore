@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.*
+*.sqlite*
+*.db
+*.log
+config.json
+settings.json
+secrets.yaml
+*.astraplugin
