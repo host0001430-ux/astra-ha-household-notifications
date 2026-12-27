@@ -1,0 +1,32 @@
+# Generic TEST-ONLY template and manual emitter. Review before use.
+template:
+  - triggers:
+      - trigger: event
+        event_type: household_notification_test
+    conditions:
+      - condition: template
+        value_template: >-
+          {{ trigger.event.data.event_id | default('') is string
+             and trigger.event.data.event_id | default('') | regex_match('^test-[A-Za-z0-9_-]{16,70}$')
+             and 8 <= now().hour < 22 }}
+    sensor:
+      - name: "Example Household Notification Channel"
+        unique_id: example_household_notification_channel
+        default_entity_id: sensor.example_household_notification_channel
+        state: "{{ trigger.event.data.event_id }}"
+        attributes:
+          snapshot: >-
+            {{ dict(kind='test',event_id=trigger.event.data.event_id,
+                    occurred_at=trigger.event.time_fired.isoformat(),details={}) }}
+script:
+  example_household_notification_test:
+    alias: "Example manual notification test"
+    mode: single
+    sequence:
+      - condition: template
+        value_template: "{{ 8 <= now().hour < 22 }}"
+      - variables:
+          test_id: "{{ 'test-' ~ now().strftime('%Y%m%dT%H%M%S%f') }}"
+      - event: household_notification_test
+        event_data:
+          event_id: "{{ test_id }}"
