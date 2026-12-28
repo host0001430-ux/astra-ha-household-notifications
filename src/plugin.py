@@ -47,6 +47,7 @@ STOP_TIMEOUT = 2
 MIN_BACKOFF = 2
 MAX_BACKOFF = 30
 MAX_EVENT_AGE = timedelta(seconds=90)
+MAX_CLOCK_SKEW = timedelta(seconds=2)
 MAX_DEDUPE_ROWS = 4096
 MIN_DISPATCH_INTERVAL = 15
 DEDUPE_RETENTION_SECONDS = 24 * 60 * 60
@@ -201,7 +202,7 @@ def is_fresh(fired_at: datetime, now: datetime) -> bool:
         age = now.astimezone(timezone.utc) - fired_at.astimezone(timezone.utc)
     except (ValueError, OverflowError):
         return False
-    return timedelta(0) <= age <= MAX_EVENT_AGE
+    return -MAX_CLOCK_SKEW <= age <= MAX_EVENT_AGE
 
 
 def in_speaking_hours(local_now: datetime) -> bool:
