@@ -22,6 +22,40 @@ class Host:
  async def speak(self,text):raise AssertionError('voice forbidden in command test')
  async def stop_speaking(self):pass
 class Test(unittest.TestCase):
+ def test_clock_skew_compressed_diff_bounds(self):
+  # Synthetic timestamps mimic the sub-second lead between two hosts.
+  local=timezone(timedelta(hours=3))
+  received=datetime(2030,1,1,8,52,47,702343,tzinfo=local)
+  happened=datetime(2030,1,1,8,52,47,893470,tzinfo=local)
+  self.assertEqual(happened-received,timedelta(microseconds=191127))
+  c=p.Config(True,8123,TOKEN,False,'command',ENTITY)
+  cases=[(happened,True),
+         (received+timedelta(seconds=2),True),
+         (received+timedelta(seconds=2,microseconds=1),False),
+         (received,True),
+         (received-timedelta(seconds=90),True),
+         (received-timedelta(seconds=90,microseconds=1),False),
+         (received+timedelta(minutes=1),False)]
+  for n,(event_at,accepted) in enumerate(cases):
+   with self.subTest(n=n):
+    tr=p.EntityTracker(ENTITY);tr.feed(baseline(),c,received)
+    eid=f'alert-clock-skew-{n:06d}'
+    alert=tr.feed(change(eid,'washer_finish',at=event_at),c,received)
+    self.assertEqual(alert is not None,accepted)
+    if accepted:
+     self.assertTrue(p.eligible_to_speak(alert,received))
+     self.assertIsNone(tr.feed(change(eid,'washer_finish',at=event_at),c,received))
+  # Quiet-hours authority stays the host clock, not supplied event timestamp.
+  host_night=datetime(2030,1,1,7,59,59,900000,tzinfo=local)
+  tr=p.EntityTracker(ENTITY);tr.feed(baseline(),c,host_night)
+  event=tr.feed(change('alert-quiet-skew-0001','washer_finish',at=host_night+timedelta(milliseconds=200)),c,host_night)
+  self.assertIsNotNone(event)
+  self.assertFalse(p.eligible_to_speak(event,host_night))
+  host_evening=datetime(2030,1,1,22,0,0,100000,tzinfo=local)
+  tr=p.EntityTracker(ENTITY);tr.feed(baseline(),c,host_evening)
+  event=tr.feed(change('alert-night-skew-0001','washer_finish',at=host_evening-timedelta(milliseconds=200)),c,host_evening)
+  self.assertIsNotNone(event)
+  self.assertFalse(p.eligible_to_speak(event,host_evening))
  def test_tracker(self):
   c=p.Config(True,8123,TOKEN,True,'command',ENTITY);t=p.EntityTracker(ENTITY)
   self.assertIsNone(t.feed(baseline('test-old-0000000000'),c,NOW))
