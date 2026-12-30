@@ -1,7 +1,7 @@
 [plugin]
 id = "ha-household-notifications"
 name = "Home Assistant Household Notifications"
-version = "0.3.1"
+version = "0.3.2"
 description = "Local Home Assistant events with structured details and native Astra voice or command triggers."
 author = "Household Notifications contributors"
 license = "MIT"
