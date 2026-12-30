@@ -23,6 +23,7 @@ import os
 import re
 import sqlite3
 import sys
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -38,7 +39,13 @@ EVENT_TYPE = "household_notification"
 SUBSCRIPTION_ID = 1
 DEFAULT_PORT = 8123
 MAX_MESSAGE_SIZE = 32 * 1024
-MAX_QUEUE = 8
+MAX_QUEUE = 8  # bounded WebSocket transport queue
+MAX_PENDING_APPLIANCE = 8
+MAX_PENDING_MAINTENANCE = 6
+MAINTENANCE_GATE_ENTITY = "input_boolean.astra_maintenance_voice_enabled"
+GATE_CHECK_TIMEOUT = 2.0
+MAX_GATE_HEADERS = 8 * 1024
+MAX_GATE_BODY = 16 * 1024
 OPEN_TIMEOUT = 5
 HANDSHAKE_TIMEOUT = 5
 CLOSE_TIMEOUT = 2
@@ -50,6 +57,8 @@ MAX_EVENT_AGE = timedelta(seconds=90)
 MAX_CLOCK_SKEW = timedelta(seconds=2)
 MAX_DEDUPE_ROWS = 4096
 MIN_DISPATCH_INTERVAL = 15
+# Each reminder kind is independent and cannot consume the existing appliance rate budget.
+MAINTENANCE_INTERVAL = 23 * 60 * 60
 DEDUPE_RETENTION_SECONDS = 24 * 60 * 60
 MAX_TOKEN_LENGTH = 8192
 
@@ -59,8 +68,27 @@ PHRASES = MappingProxyType(
         "washer_fault": "Стиральная машина сообщила об ошибке. Проверьте её, пожалуйста.",
         "vacuum_return": "Робот-пылесос вернулся на зарядную станцию.",
         "test": "Это тестовое уведомление Астры. Проверка голосовых оповещений.",
+        "maintenance_side_brush": "Показание ресурса боковой щётки робота-пылесоса требует внимания. Осмотрите щётку.",
+        "maintenance_rolling_brush": "Показание ресурса основной щётки робота-пылесоса требует внимания. Осмотрите щётку.",
+        "maintenance_filter": "Показание ресурса фильтра робота-пылесоса требует внимания. Проверьте фильтр.",
+        "maintenance_drum": "Показание счётчика очистки барабана стиральной машины требует внимания.",
+        "maintenance_detergent": "Показание датчика моющего средства стиральной машины требует внимания. Проверьте его наличие.",
+        "maintenance_softener": "Показание датчика кондиционера стиральной машины требует внимания. Проверьте его наличие.",
     }
 )
+
+MAINTENANCE_KINDS = frozenset({
+    "maintenance_side_brush", "maintenance_rolling_brush", "maintenance_filter",
+    "maintenance_drum", "maintenance_detergent", "maintenance_softener",
+})
+DEVICE_NAMES = MappingProxyType({
+    "washer_finish": "Стиральная машина", "washer_fault": "Стиральная машина",
+    "vacuum_return": "Робот-пылесос", "test": "Тест",
+    "maintenance_side_brush": "Робот-пылесос", "maintenance_rolling_brush": "Робот-пылесос",
+    "maintenance_filter": "Робот-пылесос", "maintenance_drum": "Стиральная машина",
+    "maintenance_detergent": "Стиральная машина", "maintenance_softener": "Стиральная машина",
+})
+_MAINTENANCE_ID = re.compile(r"alert-maint-[a-f0-9]{64}", re.ASCII)
 
 _ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{16,80}", re.ASCII)
 _TIMESTAMP_PATTERN = re.compile(
@@ -162,7 +190,7 @@ class Alert:
     def payload(self) -> dict:
         return {"event_id": hashlib.sha256(self.event_id.encode("ascii")).hexdigest(), "kind": self.kind,
                 "occurred_at": self.fired_at.isoformat(),
-                "device": {"washer_finish": "Стиральная машина", "washer_fault": "Стиральная машина", "vacuum_return": "Робот-пылесос", "test": "Тест"}[self.kind],
+                "device": DEVICE_NAMES[self.kind],
                 "speech": self.phrase, "details": dict(self.details)}
 
 
@@ -170,6 +198,8 @@ class Alert:
 def validate_details(kind: str, raw: object) -> dict | None:
     if type(raw) is not dict:
         return None
+    if kind in MAINTENANCE_KINDS:
+        return {} if raw == {} else None
     permitted={"washer_finish":set(), "washer_fault":{"progress_percent"},
                "vacuum_return":{"battery","cleaning_time"}, "test":set()}.get(kind)
     if permitted is None or set(raw)-permitted:
@@ -235,6 +265,10 @@ def validate_event(
     if type(event_id) is not str or _ID_PATTERN.fullmatch(event_id) is None:
         return None
 
+    if kind in MAINTENANCE_KINDS and _MAINTENANCE_ID.fullmatch(event_id) is None:
+        return None
+    if kind not in MAINTENANCE_KINDS and event_id.startswith("alert-maint-"):
+        return None
     fired_at = parse_timestamp(event.get("time_fired"))
     if fired_at is None:
         return None
@@ -296,10 +330,34 @@ class DedupeStore:
             )
             if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
                 raise sqlite3.DatabaseError("Invalid deduplication database")
+            # Pending work is connection-local. A crashed prior process never
+            # resumes its queue. A concurrent duplicate process can only suppress
+            # pending speech, not authorize extra attempts.
+            db.execute("UPDATE claims SET disposition='abandoned_before_dispatch' WHERE disposition='queued'")
         except BaseException:
             db.close()
             raise
         self._db = db
+
+    @staticmethod
+    def _rate_disposition(db, now_seconds: int, kind: str, disposition: str) -> str:
+        if disposition != "attempt_reserved":
+            return disposition
+        if kind in MAINTENANCE_KINDS:
+            last = db.execute(
+                "SELECT MAX(claimed_at) FROM claims WHERE disposition='attempt_reserved' AND kind=?",
+                (kind,),
+            ).fetchone()[0]
+            threshold = MAINTENANCE_INTERVAL
+        else:
+            kinds = tuple(sorted(MAINTENANCE_KINDS))
+            placeholders = ",".join("?" for _ in kinds)
+            last = db.execute(
+                "SELECT MAX(claimed_at) FROM claims WHERE disposition='attempt_reserved' AND kind NOT IN (" + placeholders + ")",
+                kinds,
+            ).fetchone()[0]
+            threshold = MIN_DISPATCH_INTERVAL
+        return "rate_suppressed" if last is not None and now_seconds-last < threshold else disposition
 
     def claim(self, event_id: str, now_seconds: int, kind: str, disposition: str) -> str | None:
         db = self._db
@@ -311,10 +369,7 @@ class DedupeStore:
                 "DELETE FROM claims WHERE claimed_at < ?",
                 (now_seconds - DEDUPE_RETENTION_SECONDS,),
             )
-            if disposition == "attempt_reserved":
-                last = db.execute("SELECT MAX(claimed_at) FROM claims WHERE disposition='attempt_reserved'").fetchone()[0]
-                if last is not None and now_seconds-last < MIN_DISPATCH_INTERVAL:
-                    disposition = "rate_suppressed"
+            disposition = self._rate_disposition(db, now_seconds, kind, disposition)
             # Preserve live claims when full. Dropping a new event is safer
             # than evicting an ID that could still be replayed.
             cursor = db.execute(
@@ -332,6 +387,42 @@ class DedupeStore:
         except BaseException:
             db.rollback()
             raise
+
+    def settle(self, event_id: str, now_seconds: int, kind: str, disposition: str) -> str | None:
+        """Atomically transition a queued ingress claim. Never recreate/retry one."""
+        db = self._db
+        if db is None:
+            return None
+        digest = hashlib.sha256(event_id.encode("ascii")).hexdigest()
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            row = db.execute(
+                "SELECT kind, disposition FROM claims WHERE event_id=?", (digest,)
+            ).fetchone()
+            if row != (kind, "queued"):
+                db.commit()
+                return None
+            disposition = self._rate_disposition(db, now_seconds, kind, disposition)
+            cursor = db.execute(
+                "UPDATE claims SET claimed_at=?, disposition=? WHERE event_id=? AND kind=? AND disposition='queued'",
+                (now_seconds, disposition, digest, kind),
+            )
+            changed = cursor.rowcount == 1
+            db.commit()
+            return disposition if changed else None
+        except BaseException:
+            db.rollback()
+            raise
+
+    def mark_not_dispatched(self, event_id: str, kind: str) -> None:
+        # Used only before *any* speech/trigger RPC can have been attempted.
+        db = self._db
+        if db is not None:
+            db.execute(
+                "UPDATE claims SET disposition='final_gate_suppressed' "
+                "WHERE event_id=? AND kind=? AND disposition='attempt_reserved'",
+                (hashlib.sha256(event_id.encode("ascii")).hexdigest(), kind),
+            )
 
     def close(self) -> None:
         db, self._db = self._db, None
@@ -375,6 +466,79 @@ def decode_message(raw: object) -> dict[str, Any] | None:
     except (ValueError, RecursionError, OverflowError):
         return None
     return message if type(message) is dict else None
+
+
+async def read_maintenance_gate(settings: Config) -> str:
+    """Read only the fixed HA activation helper on the already authorized loopback.
+    
+    No arbitrary path or host, no redirect/proxy, no broad state request.
+    Strict bounded HTTP/JSON; only the boolean state is retained. An unreachable,
+    absent/unknown, malformed, redirected or otherwise uncertain response fails closed.
+    """
+    if not settings.enabled or not valid_port(settings.port) or not valid_token(settings.token):
+        return "unavailable"
+    writer = None
+    try:
+        async with asyncio.timeout(GATE_CHECK_TIMEOUT):
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", settings.port, limit=MAX_GATE_HEADERS
+            )
+            request = (
+                f"GET /api/states/{MAINTENANCE_GATE_ENTITY} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{settings.port}\r\n"
+                f"Authorization: Bearer {settings.token}\r\n"
+                "Accept: application/json\r\n"
+                "Accept-Encoding: identity\r\nConnection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(request)
+            await writer.drain()
+            header = await reader.readuntil(b"\r\n\r\n")
+            if len(header) > MAX_GATE_HEADERS:
+                return "unavailable"
+            lines = header[:-4].split(b"\r\n")
+            status = lines[0].split(b" ", 2)
+            if len(status) < 2 or status[0] not in (b"HTTP/1.1", b"HTTP/1.0") or status[1] != b"200":
+                return "unavailable"
+            critical: dict[bytes, bytes] = {}
+            for line in lines[1:]:
+                name, separator, value = line.partition(b":")
+                if not separator or re.fullmatch(rb"[A-Za-z0-9-]+", name) is None:
+                    return "unavailable"
+                name = name.lower()
+                if name in (b"content-length", b"content-type", b"transfer-encoding", b"content-encoding"):
+                    if name in critical:
+                        return "unavailable"
+                    critical[name] = value.strip()
+            if b"transfer-encoding" in critical or critical.get(b"content-encoding", b"identity").lower() != b"identity":
+                return "unavailable"
+            if critical.get(b"content-type", b"").split(b";", 1)[0].strip().lower() != b"application/json":
+                return "unavailable"
+            raw_length = critical.get(b"content-length", b"")
+            if re.fullmatch(rb"[0-9]{1,5}", raw_length) is None:
+                return "unavailable"
+            length = int(raw_length)
+            if not 0 < length <= MAX_GATE_BODY:
+                return "unavailable"
+            body = decode_message((await reader.readexactly(length)).decode("utf-8"))
+            if body is None or body.get("entity_id") != MAINTENANCE_GATE_ENTITY:
+                return "unavailable"
+            state = body.get("state")
+            return state if type(state) is str and state in ("on", "off") else "unavailable"
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # Never report HTTP headers, credentials, response body or exception.
+        return "unavailable"
+    finally:
+        if writer is not None:
+            writer.close()
+            try:
+                async with asyncio.timeout(0.25):
+                    await writer.wait_closed()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
 
 
 def is_subscription_message(message: dict[str, Any], message_type: str) -> bool:
@@ -495,6 +659,145 @@ class EntityTracker:
         return alert
 
 
+@dataclass(frozen=True, slots=True)
+class PendingAlert:
+    alert: Alert
+    deadline: float
+
+
+class DispatchQueue:
+    """Connection-local, bounded queue. No replay across disconnect or restart."""
+    def __init__(self) -> None:
+        self.faults: deque[PendingAlert] = deque()
+        self.appliances: deque[PendingAlert] = deque()
+        self.maintenance: deque[PendingAlert] = deque()
+        self.ready = asyncio.Event()
+        self.closed = False
+
+    def _terminal(self, pending: PendingAlert, store: DedupeStore, now: datetime, reason: str) -> None:
+        a = pending.alert
+        store.settle(a.event_id, int(now.timestamp()), a.kind, reason)
+
+    def expire(self, store: DedupeStore, now: datetime, monotonic: float) -> None:
+        for lane in (self.faults, self.appliances, self.maintenance):
+            kept = deque()
+            while lane:
+                item = lane.popleft()
+                if monotonic > item.deadline or not is_fresh(item.alert.fired_at, now):
+                    self._terminal(item, store, now, "queue_expired")
+                else:
+                    kept.append(item)
+            lane.extend(kept)
+
+    def offer(self, alert: Alert, store: DedupeStore, now: datetime, monotonic: float) -> bool:
+        if self.closed:
+            store.claim(alert.event_id, int(now.timestamp()), alert.kind, "connection_lost")
+            return False
+        self.expire(store, now, monotonic)
+        if store.claim(alert.event_id, int(now.timestamp()), alert.kind, "queued") != "queued":
+            return False
+        # Both wall time and monotonic deadline are checked before dispatch.
+        # A backwards wall clock must never extend the event's remaining TTL.
+        age = max(timedelta(0), now.astimezone(timezone.utc) - alert.fired_at)
+        remaining = max(0.0, (MAX_EVENT_AGE - age).total_seconds())
+        item = PendingAlert(alert, monotonic + remaining)
+        if alert.kind in MAINTENANCE_KINDS:
+            # Keep one pending per kind, but retain the genuinely freshest
+            # validated event. Never let a nearly-expiring older item swallow
+            # a later condition fact. Replacement stays in the same lane slot.
+            for index, old in enumerate(self.maintenance):
+                if old.alert.kind == alert.kind:
+                    if self._fresher(item, old):
+                        self._terminal(old, store, now, "maintenance_superseded")
+                        self.maintenance[index] = item
+                        self.ready.set()
+                        return True
+                    self._terminal(item, store, now, "maintenance_pending_coalesced")
+                    return False
+            if len(self.maintenance) >= MAX_PENDING_MAINTENANCE:
+                self._terminal(item, store, now, "queue_full")
+                return False
+            self.maintenance.append(item)
+        else:
+            if len(self.faults) + len(self.appliances) >= MAX_PENDING_APPLIANCE:
+                if alert.kind == "washer_fault" and self.appliances:
+                    evicted = self.appliances.popleft()
+                    self._terminal(evicted, store, now, "priority_evicted")
+                else:
+                    self._terminal(item, store, now, "queue_full")
+                    return False
+            (self.faults if alert.kind == "washer_fault" else self.appliances).append(item)
+        self.ready.set()
+        return True
+
+    @staticmethod
+    def _fresher(candidate: PendingAlert, existing: PendingAlert) -> bool:
+        return (
+            candidate.alert.fired_at > existing.alert.fired_at
+            and candidate.deadline > existing.deadline
+        )
+
+    def superseded_during_check(
+        self, item: PendingAlert, store: DedupeStore, now: datetime, monotonic: float,
+    ) -> bool:
+        self.expire(store, now, monotonic)
+        if any(
+            x.alert.kind == item.alert.kind and self._fresher(x, item)
+            for x in self.maintenance
+        ):
+            self._terminal(item, store, now, "maintenance_superseded")
+            return True
+        return False
+
+    def defer_for_appliance(
+        self, item: PendingAlert, store: DedupeStore, now: datetime, monotonic: float,
+    ) -> None:
+        """A not-yet-attempted maintenance item yields to a newly queued appliance."""
+        if self.closed:
+            self._terminal(item, store, now, "connection_lost")
+            return
+        if monotonic > item.deadline or not is_fresh(item.alert.fired_at, now):
+            self._terminal(item, store, now, "queue_expired")
+            return
+        self.expire(store, now, monotonic)
+        for index, other in enumerate(self.maintenance):
+            if other.alert.kind == item.alert.kind:
+                if self._fresher(other, item):
+                    self._terminal(item, store, now, "maintenance_superseded")
+                    return
+                self._terminal(other, store, now, "maintenance_pending_coalesced")
+                del self.maintenance[index]
+                break
+        if len(self.maintenance) >= MAX_PENDING_MAINTENANCE:
+            self._terminal(item, store, now, "queue_full")
+            return
+        # The item was already the oldest in the maintenance lane.
+        self.maintenance.appendleft(item)
+        self.ready.set()
+
+    async def get(self) -> PendingAlert | None:
+        while True:
+            if self.closed:
+                return None
+            # No await between checking the lanes and clearing the event:
+            # producer and consumer share a single asyncio event loop.
+            for lane in (self.faults, self.appliances, self.maintenance):
+                if lane:
+                    return lane.popleft()
+            self.ready.clear()
+            await self.ready.wait()
+
+    def close(self) -> None:
+        self.closed = True
+        self.ready.set()
+
+    def drain(self, store: DedupeStore, now: datetime, reason: str) -> None:
+        for lane in (self.faults, self.appliances, self.maintenance):
+            while lane:
+                item = lane.popleft()
+                self._terminal(item, store, now, reason)
+
+
 class HouseholdVoice(Plugin):
     def __init__(self) -> None:
         super().__init__()
@@ -503,6 +806,8 @@ class HouseholdVoice(Plugin):
         self._started = False
         self._shutdown = False
         self._worker: asyncio.Task[None] | None = None
+        self._receiver: asyncio.Task[None] | None = None
+        self._dispatcher: asyncio.Task[None] | None = None
         self._speaking = False
         self._test_claimed = False
 
@@ -570,8 +875,10 @@ class HouseholdVoice(Plugin):
             self._started
             and not self._shutdown
             and self._settings is settings
-            and asyncio.current_task() is self._worker
+            and self._worker is not None
+            and asyncio.current_task() in (self._worker, self._receiver, self._dispatcher)
             and not self._worker.cancelling()
+            and not asyncio.current_task().cancelling()
         )
 
     async def _stop_own(self) -> None:
@@ -600,40 +907,164 @@ class HouseholdVoice(Plugin):
         finally:
             self._speaking = False
 
-    async def _handle_message(
-        self,
-        raw: str | bytes,
-        settings: Config,
-        store: DedupeStore,
-        tracker: EntityTracker,
+    def _ingest(
+        self, raw: str | bytes, settings: Config, store: DedupeStore,
+        tracker: EntityTracker, queue: DispatchQueue,
     ) -> None:
         alert = tracker.feed(raw, settings)
-        if alert is None or not self._active(settings) or self.host is None:
+        if alert is None or not self._active(settings):
             return
-
         now = datetime.now().astimezone()
-        if not is_fresh(alert.fired_at,now):
+        disposition = None
+        if not is_fresh(alert.fired_at, now):
+            disposition = "ingress_expired"
+        elif not in_speaking_hours(now):
+            disposition = "quiet_suppressed"
+        elif self.host is None:
+            disposition = "host_unavailable"
+        elif settings.route == "command" and "on_household_event" not in self.active_triggers:
+            disposition = "no_active_trigger"
+        elif alert.kind == "test" and self._test_claimed:
+            disposition = "test_suppressed"
+        if disposition is not None:
+            store.claim(alert.event_id, int(now.timestamp()), alert.kind, disposition)
             return
-        if alert.kind == "test" and self._test_claimed:
-            return
-        quiet=not in_speaking_hours(now)
-        inactive=settings.route=="command" and "on_household_event" not in self.active_triggers
-        disposition="quiet_suppressed" if quiet else "no_active_trigger" if inactive else "attempt_reserved"
-        claim = store.claim(alert.event_id, int(now.timestamp()), alert.kind, disposition)
-        if claim != "attempt_reserved":
-            return
-
-        if alert.kind == "test":
+        admitted = queue.offer(alert, store, now, asyncio.get_running_loop().time())
+        if admitted and alert.kind == "test":
             self._test_claimed = True
 
-        if self._active(settings) and eligible_to_speak(
-            alert, datetime.now().astimezone()
-        ):
+    async def _receive_loop(
+        self, ws: ClientConnection, settings: Config, store: DedupeStore,
+        tracker: EntityTracker, queue: DispatchQueue,
+    ) -> None:
+        try:
+            while self._active(settings):
+                raw = await ws.recv()
+                if not self._active(settings):
+                    return
+                self._ingest(raw, settings, store, tracker, queue)
+        finally:
+            # Stop the next dispatch immediately when transport ends; existing
+            # accepted speech may finish without using a global stop operation.
+            queue.close()
+
+    async def _dispatch_loop(
+        self, settings: Config, store: DedupeStore, queue: DispatchQueue,
+    ) -> None:
+        while self._active(settings):
+            item = await queue.get()
+            if item is None:
+                return
+            alert = item.alert
+            now = datetime.now().astimezone()
+            if not self._active(settings):
+                disposition = "shutdown_dropped"
+            elif asyncio.get_running_loop().time() > item.deadline or not is_fresh(alert.fired_at, now):
+                disposition = "queue_expired"
+            elif not in_speaking_hours(now):
+                disposition = "quiet_suppressed"
+            elif self.host is None:
+                disposition = "host_unavailable"
+            elif settings.route == "command" and "on_household_event" not in self.active_triggers:
+                disposition = "no_active_trigger"
+            else:
+                disposition = "attempt_reserved"
+            if disposition == "attempt_reserved" and alert.kind in MAINTENANCE_KINDS:
+                # The producer's activation gate is checked again for this
+                # pending item, immediately before dispatch. It may have been
+                # toggled OFF while a previous sentence was being spoken.
+                try:
+                    gate = await read_maintenance_gate(settings)
+                except asyncio.CancelledError:
+                    reason = (
+                        "config_changed_dropped"
+                        if not self._shutdown and self._settings is not settings
+                        else "shutdown_dropped"
+                    )
+                    store.settle(alert.event_id, int(datetime.now().timestamp()), alert.kind, reason)
+                    raise
+                now = datetime.now().astimezone()
+                mono = asyncio.get_running_loop().time()
+                if queue.closed:
+                    disposition = "connection_lost"
+                elif not self._active(settings):
+                    disposition = "shutdown_dropped"
+                elif mono > item.deadline or not is_fresh(alert.fired_at, now):
+                    disposition = "queue_expired"
+                elif not in_speaking_hours(now):
+                    disposition = "quiet_suppressed"
+                elif self.host is None:
+                    disposition = "host_unavailable"
+                elif settings.route == "command" and "on_household_event" not in self.active_triggers:
+                    disposition = "no_active_trigger"
+                elif gate == "off":
+                    disposition = "maintenance_gate_off"
+                elif gate != "on":
+                    disposition = "maintenance_gate_unavailable"
+                elif queue.superseded_during_check(item, store, now, mono):
+                    continue
+                elif queue.faults or queue.appliances:
+                    # No audio or attempt reservation yet. Let the higher
+                    # lane proceed, then check the gate anew if still fresh.
+                    queue.defer_for_appliance(item, store, now, mono)
+                    continue
+            # Transactionally reserve *before* dispatch, preserving existing
+            # shared appliance and per-kind maintenance rate budgets.
+            claim = store.settle(alert.event_id, int(now.timestamp()), alert.kind, disposition)
+            if claim != "attempt_reserved":
+                continue
+            # No await before the final clock/capability gate. Uncertain attempts
+            # remain reserved for dedupe; never preempt merely to prioritize.
+            if not self._active(settings) or not eligible_to_speak(
+                alert, datetime.now().astimezone()
+            ) or asyncio.get_running_loop().time() > item.deadline or self.host is None:
+                store.mark_not_dispatched(alert.event_id, alert.kind)
+                continue
             if settings.route == "command":
-                async with asyncio.timeout(5):
-                    await self.fire_trigger("on_household_event", alert.payload())
+                try:
+                    async with asyncio.timeout(5):
+                        await self.fire_trigger("on_household_event", alert.payload())
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # An uncertain dispatch stays reserved, do not replay, and
+                    # do not drop unrelated queued alerts due to an RPC failure.
+                    pass
             else:
                 await self._speak_once(alert.phrase)
+
+    async def _run_session(
+        self, ws: ClientConnection, settings: Config, store: DedupeStore,
+    ) -> None:
+        tracker = EntityTracker(settings.entity_id)
+        queue = DispatchQueue()
+        receiver = asyncio.create_task(self._receive_loop(ws, settings, store, tracker, queue))
+        dispatcher = asyncio.create_task(self._dispatch_loop(settings, store, queue))
+        self._receiver, self._dispatcher = receiver, dispatcher
+        try:
+            # Any transport failure or worker failure ends the connection-local
+            # queue. Nothing pending may be replayed after reconnect.
+            done, _ = await asyncio.wait((receiver, dispatcher), return_when=asyncio.FIRST_COMPLETED)
+            if receiver in done and dispatcher not in done:
+                # The receiver closed the queue. Do not speak pending events
+                # after disconnect; only allow already-accepted speech to end.
+                queue.drain(store, datetime.now().astimezone(), "connection_lost")
+                await asyncio.gather(dispatcher, return_exceptions=True)
+        finally:
+            queue.close()
+            for task in (receiver, dispatcher):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(receiver, dispatcher, return_exceptions=True)
+            reason = (
+                "config_changed_dropped" if not self._shutdown and self._settings is not settings
+                else "shutdown_dropped" if self._shutdown or self._worker.cancelling()
+                else "connection_lost"
+            )
+            try:
+                queue.drain(store, datetime.now().astimezone(), reason)
+            finally:
+                self._receiver = self._dispatcher = None
 
     async def _run_bridge(self, settings: Config) -> None:
         delay = MIN_BACKOFF
@@ -655,14 +1086,11 @@ class HouseholdVoice(Plugin):
                 ) as ws:
                     await authenticate_and_subscribe(ws, settings.token, settings.entity_id)
                     connected_at = asyncio.get_running_loop().time()
-                    tracker = EntityTracker(settings.entity_id)
-                    while self._active(settings):
-                        raw = await ws.recv()
-                        if not self._active(settings):
-                            return
+                    try:
+                        await self._run_session(ws, settings, store)
+                    finally:
                         if asyncio.get_running_loop().time() - connected_at >= MAX_BACKOFF:
                             delay = MIN_BACKOFF
-                        await self._handle_message(raw, settings, store, tracker)
             except asyncio.CancelledError:
                 raise
             except Exception:
