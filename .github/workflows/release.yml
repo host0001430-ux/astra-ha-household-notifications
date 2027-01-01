@@ -16,8 +16,8 @@ on:
     # another plugin's tag, where it fails the version assertion; a glob
     # narrower than it never starts at all, and a release that silently does
     # nothing is the worst of the two.
-    # v0.3.2 is a manual exact-byte Windows x64 release; do not generate noarch.
-    tags: ["v*", "!v0.3.2"]
+    # v0.3.2 and v0.3.4 are manual exact-byte Windows x64 releases; do not generate noarch.
+    tags: ["v*", "!v0.3.2", "!v0.3.4"]
 
 # Required, and required HERE: a reusable workflow can only reduce the
 # permissions its caller granted, never grant itself more. Leave all three.
