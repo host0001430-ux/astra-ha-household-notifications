@@ -22,6 +22,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import sys
 from collections import deque
 from dataclasses import dataclass, field
@@ -301,17 +302,53 @@ def database_path(appdata: str | None) -> Path:
     return root / "Astra" / PLUGIN_ID / "events.sqlite3"
 
 
+def acquire_owner(path: Path) -> int:
+    """Exclusive non-blocking local process ownership; no stale PID lease.
+
+    Keep the lock file and descriptor for the DB owner's lifetime. Closing
+    or process death releases the OS lock, not the file name. Never unlink it.
+    """
+    lock = path.with_name(path.name + ".owner.lock")
+    if lock.is_symlink():
+        raise OSError("Invalid ownership file")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(lock, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or lock.is_symlink():
+            raise OSError("Invalid ownership file")
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            # Windows permits locking beyond EOF. No write to a competitor's file.
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        elif os.name == "posix":
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            raise OSError("Unsupported ownership lock")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 class DedupeStore:
     """Commit a claim before speech. A failed or uncertain attempt stays claimed."""
 
     def __init__(self) -> None:
         self._db: sqlite3.Connection | None = None
+        self._owner: int | None = None
 
     def open(self) -> None:
+        if self._owner is not None or self._db is not None:
+            raise RuntimeError("Ownership already held")
         path = database_path(os.environ.get("APPDATA"))
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        db = sqlite3.connect(path, timeout=0.2, isolation_level=None)
+        owner = acquire_owner(path)
+        db = None
         try:
+            db = sqlite3.connect(path, timeout=0.2, isolation_level=None)
             db.execute("PRAGMA trusted_schema = OFF")
             mode = db.execute("PRAGMA journal_mode = DELETE").fetchone()
             if mode != ("delete",):
@@ -330,13 +367,17 @@ class DedupeStore:
             )
             if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
                 raise sqlite3.DatabaseError("Invalid deduplication database")
-            # Pending work is connection-local. A crashed prior process never
-            # resumes its queue. A concurrent duplicate process can only suppress
-            # pending speech, not authorize extra attempts.
+            # Only the OS-lock owner may abandon crash leftovers. A competitor
+            # never reaches the DB, so cannot clear a live owner's queue.
             db.execute("UPDATE claims SET disposition='abandoned_before_dispatch' WHERE disposition='queued'")
         except BaseException:
-            db.close()
+            try:
+                if db is not None:
+                    db.close()
+            finally:
+                os.close(owner)
             raise
+        self._owner = owner
         self._db = db
 
     @staticmethod
@@ -356,7 +397,10 @@ class DedupeStore:
                 "SELECT MAX(claimed_at) FROM claims WHERE disposition='attempt_reserved' AND kind NOT IN (" + placeholders + ")",
                 kinds,
             ).fetchone()[0]
-            threshold = MIN_DISPATCH_INTERVAL
+            # The existing durable schema stores whole seconds. A full extra
+            # second conservatively ensures the real interval is at least the
+            # configured value even at a fractional timestamp; no DB migration.
+            threshold = MIN_DISPATCH_INTERVAL + 1
         return "rate_suppressed" if last is not None and now_seconds-last < threshold else disposition
 
     def claim(self, event_id: str, now_seconds: int, kind: str, disposition: str) -> str | None:
@@ -403,6 +447,12 @@ class DedupeStore:
                 db.commit()
                 return None
             disposition = self._rate_disposition(db, now_seconds, kind, disposition)
+            if disposition == "rate_suppressed" and kind not in MAINTENANCE_KINDS:
+                # The event remains atomically claimed as queued, NOT as an
+                # attempted delivery. A serial worker may retry this reservation
+                # while it is still fresh, connected and eligible.
+                db.commit()
+                return "rate_deferred"
             cursor = db.execute(
                 "UPDATE claims SET claimed_at=?, disposition=? WHERE event_id=? AND kind=? AND disposition='queued'",
                 (now_seconds, disposition, digest, kind),
@@ -426,8 +476,13 @@ class DedupeStore:
 
     def close(self) -> None:
         db, self._db = self._db, None
-        if db is not None:
-            db.close()
+        owner, self._owner = self._owner, None
+        try:
+            if db is not None:
+                db.close()
+        finally:
+            if owner is not None:
+                os.close(owner)
 
 
 class _NoRedirectConnect(connect):
@@ -775,6 +830,26 @@ class DispatchQueue:
         self.maintenance.appendleft(item)
         self.ready.set()
 
+    def defer_for_rate(
+        self, item: PendingAlert, store: DedupeStore, now: datetime, monotonic: float,
+    ) -> bool:
+        # Called synchronously after an appliance was popped and reserve was
+        # deferred. No await occurs before re-inserting, so the prior slot is
+        # still available; a higher-priority fault may enter during the wait.
+        if self.closed:
+            self._terminal(item, store, now, "connection_lost")
+            return False
+        if monotonic >= item.deadline or not is_fresh(item.alert.fired_at, now):
+            self._terminal(item, store, now, "queue_expired")
+            return False
+        if item.alert.kind in MAINTENANCE_KINDS or len(self.faults) + len(self.appliances) >= MAX_PENDING_APPLIANCE:
+            self._terminal(item, store, now, "queue_full")
+            return False
+        lane = self.faults if item.alert.kind == "washer_fault" else self.appliances
+        lane.appendleft(item)
+        self.ready.set()
+        return True
+
     async def get(self) -> PendingAlert | None:
         while True:
             if self.closed:
@@ -810,6 +885,8 @@ class HouseholdVoice(Plugin):
         self._dispatcher: asyncio.Task[None] | None = None
         self._speaking = False
         self._test_claimed = False
+        # Retained across configuration changes and reconnects in this host.
+        self._next_appliance_attempt = 0.0
 
     @trigger("Событие умного дома", fields=[])
     def on_household_event(self):
@@ -1010,7 +1087,21 @@ class HouseholdVoice(Plugin):
                     continue
             # Transactionally reserve *before* dispatch, preserving existing
             # shared appliance and per-kind maintenance rate budgets.
-            claim = store.settle(alert.event_id, int(now.timestamp()), alert.kind, disposition)
+            if (disposition == "attempt_reserved" and alert.kind not in MAINTENANCE_KINDS
+                and asyncio.get_running_loop().time() < self._next_appliance_attempt):
+                # Also constrain the live dispatcher by monotonic time, even
+                # if the wall-clock jumps forward. Existing queued claim stays.
+                claim = "rate_deferred"
+            else:
+                claim = store.settle(alert.event_id, int(now.timestamp()), alert.kind, disposition)
+            if claim == "rate_deferred":
+                mono = asyncio.get_running_loop().time()
+                if queue.defer_for_rate(item, store, datetime.now().astimezone(), mono):
+                    # Bounded interruptible wait. The item is already back in
+                    # the lane, so cancellation/disconnect drains its claim.
+                    # Every retry starts all freshness and capability gates anew.
+                    await asyncio.sleep(min(0.5, max(0.0, item.deadline - mono)))
+                continue
             if claim != "attempt_reserved":
                 continue
             # No await before the final clock/capability gate. Uncertain attempts
@@ -1020,6 +1111,8 @@ class HouseholdVoice(Plugin):
             ) or asyncio.get_running_loop().time() > item.deadline or self.host is None:
                 store.mark_not_dispatched(alert.event_id, alert.kind)
                 continue
+            if alert.kind not in MAINTENANCE_KINDS:
+                self._next_appliance_attempt = asyncio.get_running_loop().time() + MIN_DISPATCH_INTERVAL + 0.01
             if settings.route == "command":
                 try:
                     async with asyncio.timeout(5):

@@ -1,7 +1,7 @@
 [plugin]
 id = "ha-household-notifications"
 name = "Home Assistant Household Notifications"
-version = "0.3.2"
+version = "0.3.4"
 description = "Local Home Assistant events with structured details and native Astra voice or command triggers."
 author = "Household Notifications contributors"
 license = "MIT"
@@ -24,4 +24,9 @@ schema = '''{"type":"object","properties":{"enabled":{"type":"boolean","title":"
 
 [platform]
 os = ["windows"]
+arch = ["x86_64"]
+
+[bundle]
+schema = "astra.bundle/2"
+target = "windows-x64"
 
