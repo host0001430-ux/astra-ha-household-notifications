@@ -1,7 +1,7 @@
 [plugin]
 id = "ha-household-notifications"
 name = "Home Assistant Household Notifications"
-version = "0.3.4"
+version = "0.3.5"
 description = "Local Home Assistant events with structured details and native Astra voice or command triggers."
 author = "Household Notifications contributors"
 license = "MIT"
@@ -20,7 +20,7 @@ speak = { reason = "Speak validated household notifications using the user-selec
 fire_trigger = { reason = "Pass validated notification facts to a user-bound Astra command; downstream actions may use cloud providers." }
 
 [config]
-schema = '''{"type":"object","properties":{"enabled":{"type":"boolean","title":"Enable local event connection","default":false},"port":{"type":"integer","title":"Local Home Assistant port","minimum":1,"maximum":65535,"default":8123},"token":{"type":"string","title":"Home Assistant access token","format":"password","default":""},"allow_test":{"type":"boolean","title":"Test-only mode (disable only after validation)","default":true},"entity_id":{"type":"string","title":"Dedicated sensor entity ID","default":""},"route":{"type":"string","enum":["command","voice"],"title":"Event routing","default":"command"}},"additionalProperties":false}'''
+schema = '''{"type":"object","properties":{"enabled":{"type":"boolean","title":"Enable local event connection","default":false},"port":{"type":"integer","title":"Local Home Assistant port","minimum":1,"maximum":65535,"default":8123},"token":{"type":"string","title":"Home Assistant access token","format":"password","default":""},"allow_test":{"type":"boolean","title":"Test-only mode (disable only after validation)","default":true},"entity_id":{"type":"string","title":"Dedicated sensor entity ID","default":""},"route":{"type":"string","enum":["command","voice"],"title":"Event routing","default":"command"},"enable_dp28":{"type":"boolean","title":"Enable locally verified robot fault voice (production voice only)","default":false}},"additionalProperties":false}'''
 
 [platform]
 os = ["windows"]
