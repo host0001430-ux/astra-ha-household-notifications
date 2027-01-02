@@ -8,6 +8,7 @@ Configuration keys:
     token       Home Assistant access token, required when enabled.
     allow_test  Boolean: when True accept only explicitly labeled test events.
     route       command (default) or voice, never both.
+    enable_dp28  Boolean, explicit opt-in; production voice only, default False.
 
 Event data includes kind, event_id and a validated details snapshot.
 """
@@ -57,6 +58,7 @@ MAX_BACKOFF = 30
 MAX_EVENT_AGE = timedelta(seconds=90)
 MAX_CLOCK_SKEW = timedelta(seconds=2)
 MAX_DEDUPE_ROWS = 4096
+MAX_INCIDENT_ROWS = 256
 MIN_DISPATCH_INTERVAL = 15
 # Each reminder kind is independent and cannot consume the existing appliance rate budget.
 MAINTENANCE_INTERVAL = 23 * 60 * 60
@@ -133,9 +135,11 @@ class Config:
     allow_test: bool = True
     route: str = "command"
     entity_id: str = ""
+    enable_dp28: bool = False
 
     def __post_init__(self) -> None:
-        if type(self.enabled) is not bool or type(self.allow_test) is not bool:
+        if (type(self.enabled) is not bool or type(self.allow_test) is not bool
+                or type(self.enable_dp28) is not bool):
             raise ValueError("Invalid configuration flag")
         if self.route not in ("voice", "command"):
             raise ValueError("Invalid route")
@@ -152,7 +156,7 @@ class Config:
     def from_mapping(cls, raw: object) -> Config:
         if type(raw) is not dict:
             raise ValueError("Expected configuration object")
-        if raw.keys() - {"enabled", "port", "token", "allow_test", "route", "entity_id"}:
+        if raw.keys() - {"enabled", "port", "token", "allow_test", "route", "entity_id", "enable_dp28"}:
             raise ValueError("Unknown configuration field")
         return cls(
             enabled=raw.get("enabled", False),
@@ -161,7 +165,13 @@ class Config:
             allow_test=raw.get("allow_test", True),
             route=raw.get("route", "command"),
             entity_id=raw.get("entity_id",""),
+            enable_dp28=raw.get("enable_dp28",False),
         )
+
+    @property
+    def dp28_active(self) -> bool:
+        # Test-only/command/disabled modes never subscribe to real incidents.
+        return self.enabled and self.enable_dp28 and not self.allow_test and self.route == "voice"
 
     @property
     def url(self) -> str:
@@ -338,6 +348,7 @@ class DedupeStore:
 
     def __init__(self) -> None:
         self._db: sqlite3.Connection | None = None
+        self.incident_store_failed = False
         self._owner: int | None = None
 
     def open(self) -> None:
@@ -420,10 +431,13 @@ class DedupeStore:
                 """
                 INSERT INTO claims (event_id, claimed_at, kind, disposition)
                 SELECT ?, ?, ?, ?
-                WHERE (SELECT COUNT(*) FROM claims) < ?
+                WHERE (SELECT COUNT(*) FROM claims
+                       WHERE (kind = 'incident_v2') = ?) < ?
                 ON CONFLICT(event_id) DO NOTHING
                 """,
-                (hashlib.sha256(event_id.encode('ascii')).hexdigest(), now_seconds, kind, disposition, MAX_DEDUPE_ROWS),
+                (hashlib.sha256(event_id.encode('ascii')).hexdigest(), now_seconds, kind, disposition,
+                 int(kind == "incident_v2"),
+                 MAX_INCIDENT_ROWS if kind == "incident_v2" else MAX_DEDUPE_ROWS),
             )
             inserted = cursor.rowcount == 1
             db.commit()
@@ -720,6 +734,22 @@ class PendingAlert:
     deadline: float
 
 
+def guarded(store, operation, *args):
+    # mark_not_dispatched(id,kind) vs claim/settle(id,seconds,kind,disposition).
+    kind = args[1] if len(args)==2 else args[2]
+    if kind != "incident_v2":
+        return operation(*args)
+    if store.incident_store_failed:
+        return None
+    try:
+        return operation(*args)
+    except (sqlite3.Error, OSError):
+        # An uncertain reservation stays terminal. Disable only this source
+        # class until a new session, without dropping pending v1 traffic.
+        store.incident_store_failed = True
+        return None
+
+
 class DispatchQueue:
     """Connection-local, bounded queue. No replay across disconnect or restart."""
     def __init__(self) -> None:
@@ -731,7 +761,7 @@ class DispatchQueue:
 
     def _terminal(self, pending: PendingAlert, store: DedupeStore, now: datetime, reason: str) -> None:
         a = pending.alert
-        store.settle(a.event_id, int(now.timestamp()), a.kind, reason)
+        guarded(store, store.settle, a.event_id, int(now.timestamp()), a.kind, reason)
 
     def expire(self, store: DedupeStore, now: datetime, monotonic: float) -> None:
         for lane in (self.faults, self.appliances, self.maintenance):
@@ -746,10 +776,10 @@ class DispatchQueue:
 
     def offer(self, alert: Alert, store: DedupeStore, now: datetime, monotonic: float) -> bool:
         if self.closed:
-            store.claim(alert.event_id, int(now.timestamp()), alert.kind, "connection_lost")
+            guarded(store, store.claim, alert.event_id, int(now.timestamp()), alert.kind, "connection_lost")
             return False
         self.expire(store, now, monotonic)
-        if store.claim(alert.event_id, int(now.timestamp()), alert.kind, "queued") != "queued":
+        if guarded(store, store.claim, alert.event_id, int(now.timestamp()), alert.kind, "queued") != "queued":
             return False
         # Both wall time and monotonic deadline are checked before dispatch.
         # A backwards wall clock must never extend the event's remaining TTL.
@@ -774,6 +804,13 @@ class DispatchQueue:
                 return False
             self.maintenance.append(item)
         else:
+            # New incidents may never evict v1. Yield their slot to legacy
+            # traffic if the shared queue is saturated.
+            if len(self.faults) + len(self.appliances) >= MAX_PENDING_APPLIANCE and type(alert) is not Incident:
+                victim = next((x for x in reversed(self.faults) if type(x.alert) is Incident), None)
+                if victim is not None:
+                    self.faults.remove(victim)
+                    self._terminal(victim, store, now, "legacy_capacity")
             if len(self.faults) + len(self.appliances) >= MAX_PENDING_APPLIANCE:
                 if alert.kind == "washer_fault" and self.appliances:
                     evicted = self.appliances.popleft()
@@ -781,7 +818,7 @@ class DispatchQueue:
                 else:
                     self._terminal(item, store, now, "queue_full")
                     return False
-            (self.faults if alert.kind == "washer_fault" else self.appliances).append(item)
+            (self.faults if alert.kind in ("washer_fault","incident_v2") else self.appliances).append(item)
         self.ready.set()
         return True
 
@@ -845,7 +882,7 @@ class DispatchQueue:
         if item.alert.kind in MAINTENANCE_KINDS or len(self.faults) + len(self.appliances) >= MAX_PENDING_APPLIANCE:
             self._terminal(item, store, now, "queue_full")
             return False
-        lane = self.faults if item.alert.kind == "washer_fault" else self.appliances
+        lane = self.faults if item.alert.kind in ("washer_fault","incident_v2") else self.appliances
         lane.appendleft(item)
         self.ready.set()
         return True
@@ -873,7 +910,12 @@ class DispatchQueue:
                 self._terminal(item, store, now, reason)
 
 
+from .incident import Channel, Incident
+from .bridge import Bridge
+
+
 class HouseholdVoice(Plugin):
+    # Only the statically reviewed DP28 bridge is exposed; no arbitrary source factories.
     def __init__(self) -> None:
         super().__init__()
         self._settings = Config()
@@ -1004,7 +1046,7 @@ class HouseholdVoice(Plugin):
         elif alert.kind == "test" and self._test_claimed:
             disposition = "test_suppressed"
         if disposition is not None:
-            store.claim(alert.event_id, int(now.timestamp()), alert.kind, disposition)
+            guarded(store, store.claim, alert.event_id, int(now.timestamp()), alert.kind, disposition)
             return
         admitted = queue.offer(alert, store, now, asyncio.get_running_loop().time())
         if admitted and alert.kind == "test":
@@ -1014,9 +1056,20 @@ class HouseholdVoice(Plugin):
         self, ws: ClientConnection, settings: Config, store: DedupeStore,
         tracker: EntityTracker, queue: DispatchQueue,
     ) -> None:
+        bridge=getattr(queue,"bridge",None)
         try:
+            if bridge:
+                await bridge.start()
             while self._active(settings):
                 raw = await ws.recv()
+                if bridge:
+                    msg=decode_message(raw)
+                    if msg and type(msg.get("id")) is int and msg["id"]>1:
+                        if len(raw.encode())<=4096:
+                            bridge.feed(msg)
+                        else:
+                            bridge.close()
+                        continue
                 if not self._active(settings):
                     return
                 self._ingest(raw, settings, store, tracker, queue)
@@ -1058,7 +1111,7 @@ class HouseholdVoice(Plugin):
                         if not self._shutdown and self._settings is not settings
                         else "shutdown_dropped"
                     )
-                    store.settle(alert.event_id, int(datetime.now().timestamp()), alert.kind, reason)
+                    guarded(store, store.settle, alert.event_id, int(datetime.now().timestamp()), alert.kind, reason)
                     raise
                 now = datetime.now().astimezone()
                 mono = asyncio.get_running_loop().time()
@@ -1085,15 +1138,33 @@ class HouseholdVoice(Plugin):
                     # lane proceed, then check the gate anew if still fresh.
                     queue.defer_for_appliance(item, store, now, mono)
                     continue
+            if (disposition=="attempt_reserved" and type(alert) is Incident
+                and (queue.closed or not settings.dp28_active or not getattr(queue,"bridge",None)
+                     or not alert.verified())):
+                disposition = "incident_invalidated"
+            rate_now = asyncio.get_running_loop().time()
+            if (disposition=="attempt_reserved" and type(alert) is Incident
+                    and getattr(queue,"bridge",None)
+                    and rate_now >= self._next_appliance_attempt):
+                try:
+                    allowed=await queue.bridge.preflight(alert)
+                except asyncio.CancelledError:
+                    guarded(store,store.settle,alert.event_id,int(now.timestamp()),alert.kind,"cancelled")
+                    raise
+                now=datetime.now().astimezone()
+                if (not allowed or not self._active(settings) or self.host is None or queue.closed
+                    or not alert.verified() or not settings.dp28_active or not eligible_to_speak(alert,now)
+                    or asyncio.get_running_loop().time()>item.deadline):
+                    disposition="preflight_denied"
             # Transactionally reserve *before* dispatch, preserving existing
             # shared appliance and per-kind maintenance rate budgets.
             if (disposition == "attempt_reserved" and alert.kind not in MAINTENANCE_KINDS
-                and asyncio.get_running_loop().time() < self._next_appliance_attempt):
+                and rate_now < self._next_appliance_attempt):
                 # Also constrain the live dispatcher by monotonic time, even
                 # if the wall-clock jumps forward. Existing queued claim stays.
                 claim = "rate_deferred"
             else:
-                claim = store.settle(alert.event_id, int(now.timestamp()), alert.kind, disposition)
+                claim = guarded(store, store.settle, alert.event_id, int(now.timestamp()), alert.kind, disposition)
             if claim == "rate_deferred":
                 mono = asyncio.get_running_loop().time()
                 if queue.defer_for_rate(item, store, datetime.now().astimezone(), mono):
@@ -1109,7 +1180,12 @@ class HouseholdVoice(Plugin):
             if not self._active(settings) or not eligible_to_speak(
                 alert, datetime.now().astimezone()
             ) or asyncio.get_running_loop().time() > item.deadline or self.host is None:
-                store.mark_not_dispatched(alert.event_id, alert.kind)
+                guarded(store, store.mark_not_dispatched, alert.event_id, alert.kind)
+                continue
+            if type(alert) is Incident and (queue.closed or not settings.dp28_active or not alert.verified()
+                    or not getattr(queue,"bridge",None) or not queue.bridge.final(alert)
+                    or not in_speaking_hours(datetime.now().astimezone())):
+                guarded(store, store.mark_not_dispatched, alert.event_id, alert.kind)
                 continue
             if alert.kind not in MAINTENANCE_KINDS:
                 self._next_appliance_attempt = asyncio.get_running_loop().time() + MIN_DISPATCH_INTERVAL + 0.01
@@ -1126,14 +1202,40 @@ class HouseholdVoice(Plugin):
             else:
                 await self._speak_once(alert.phrase)
 
+    def _open_incidents(self, settings, store, queue):
+        channels = []
+        if not settings.dp28_active or not getattr(queue,"bridge",None):
+            return channels
+        def offer(alert):
+            if (not settings.dp28_active or store.incident_store_failed or queue.closed or self._settings is not settings or self._shutdown
+                or not self._started or self.host is None or not alert.verified()):
+                return
+            now = datetime.now().astimezone()
+            if not in_speaking_hours(now):
+                guarded(store, store.claim, alert.event_id, int(now.timestamp()), alert.kind, "quiet_suppressed")
+                return
+            queue.offer(alert, store, now, asyncio.get_running_loop().time())
+        channel = None
+        try:
+            channel = Channel("tefal", queue.bridge, offer)
+            channels.append(channel)
+            channel.open()
+        except Exception:
+            if channel is not None:
+                channel.close()
+        return channels
+
     async def _run_session(
         self, ws: ClientConnection, settings: Config, store: DedupeStore,
     ) -> None:
         tracker = EntityTracker(settings.entity_id)
         queue = DispatchQueue()
+        if settings.dp28_active:
+            queue.bridge=Bridge(ws)
         receiver = asyncio.create_task(self._receive_loop(ws, settings, store, tracker, queue))
         dispatcher = asyncio.create_task(self._dispatch_loop(settings, store, queue))
         self._receiver, self._dispatcher = receiver, dispatcher
+        channels = self._open_incidents(settings,store,queue)
         try:
             # Any transport failure or worker failure ends the connection-local
             # queue. Nothing pending may be replayed after reconnect.
@@ -1145,6 +1247,8 @@ class HouseholdVoice(Plugin):
                 await asyncio.gather(dispatcher, return_exceptions=True)
         finally:
             queue.close()
+            for channel in channels:
+                channel.close()
             for task in (receiver, dispatcher):
                 if not task.done():
                     task.cancel()
